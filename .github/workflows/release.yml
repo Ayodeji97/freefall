@@ -166,9 +166,10 @@ jobs:
   appimage:
     name: appimage
     needs: version
-    # The client links the build machine's glibc and runs only where glibc is
-    # at least that new. 22.04 (glibc 2.35) keeps it running on Ubuntu 22.04,
-    # Debian 12 and other current LTS releases (public #1899).
+    # The client picks up glibc symbol versions from the build machine and
+    # runs only where glibc is at least as new as those. 22.04 (glibc 2.35)
+    # keeps it running on Ubuntu 22.04, Debian 12 and other current LTS
+    # releases (public #1899).
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:

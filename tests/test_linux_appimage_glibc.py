@@ -1,9 +1,10 @@
-"""The AppImage's client needs the glibc it was built against (public #1899).
+"""The AppImage's client needs the newest glibc symbol version it references (public #1899).
 On an older glibc, AppRun says which version it needs instead of the loader's
 "version `GLIBC_2.xx' not found", and never starts the client or a brain.
 Fakes stand in for the client, the Python and `getconf`."""
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_RUN = ROOT / "clients/linux/packaging/AppRun"
 RELEASE = ROOT / ".github/workflows/release.yml"
 BUILD = ROOT / "clients/linux/packaging/build-appimage.sh"
+GLIBC_NEED = ROOT / "clients/linux/packaging/glibc-need.sh"
 
 # The fake python: no libpipewire is needed here (no marker), the port probe
 # says no brain is running, starting a brain is recorded.
@@ -99,14 +101,57 @@ def test_the_brain_alone_does_not_need_the_client_glibc(appdir):
     assert done.returncode == 0 and started(appdir) == (False, True)
 
 
-def test_the_build_records_the_glibc_the_client_needs():
+@pytest.mark.parametrize("marker", ["", "2", "garbage", "2.35.1x"])
+def test_an_unreadable_marker_is_ignored_quietly(appdir, marker):
+    (appdir / "usr/share/freefall/min-glibc").write_text(marker)
+    done = run(appdir, "client", glibc="glibc 2.17")
+    assert done.returncode == 0 and started(appdir)[0]
+    assert done.stderr == ""
+
+
+# A stand-in for the client binary: versioned glibc references as they appear
+# in an ELF's version tables, plus names that are not versions.
+BINARY = b"\x7fELF\0GLIBC_2.2.5\0GLIBC_2.9\0GLIBC_PRIVATE\0GLIBC_2.34\0GLIBC_2.18\0GLIBCXX_3.4\0"
+
+
+def need(tmp_path, data, *maximum):
+    binary = tmp_path / "freefall-linux"
+    binary.write_bytes(data)
+    return subprocess.run(["bash", GLIBC_NEED, binary, *maximum], capture_output=True, text=True, timeout=20)
+
+
+def test_the_newest_glibc_version_is_found_numerically(tmp_path):
+    done = need(tmp_path, BINARY)
+    assert done.returncode == 0 and done.stdout == "2.34\n"
+
+
+@pytest.mark.parametrize("maximum", ["2.34", "2.35", "2.100"])
+def test_a_binary_within_the_supported_glibc_passes(tmp_path, maximum):
+    done = need(tmp_path, BINARY, maximum)
+    assert done.returncode == 0 and done.stdout == "2.34\n"
+
+
+@pytest.mark.parametrize("maximum", ["2.33", "2.4", "1.99"])
+def test_a_binary_that_needs_a_newer_glibc_fails_the_build(tmp_path, maximum):
+    done = need(tmp_path, BINARY, maximum)
+    assert done.returncode == 1 and done.stdout == ""
+    assert f"needs glibc 2.34, newer than the supported {maximum}" in done.stderr
+
+
+def test_a_binary_without_versioned_glibc_symbols_fails_with_a_reason(tmp_path):
+    done = need(tmp_path, b"\x7fELF\0no versions here\0GLIBC_PRIVATE\0")
+    assert done.returncode == 1 and done.stdout == ""
+    assert "no versioned glibc symbols found" in done.stderr
+
+
+def test_the_build_records_what_glibc_need_finds():
     script = BUILD.read_text()
+    assert 'glibc-need.sh" "$APPDIR/usr/bin/freefall-linux" "${FREEFALL_GLIBC_MAX:-}"' in script
     assert 'usr/share/freefall/min-glibc"' in script
-    assert "FREEFALL_GLIBC_MAX" in script
 
 
 def test_the_release_builds_the_appimage_on_the_supported_glibc():
     text = RELEASE.read_text()
-    job = text[text.index("\n  appimage:") : text.index("\n  msi:")]
+    job = re.search(r"\n  appimage:\n(.*?)(?=\n  [\w-]+:\n|\Z)", text, re.S).group(1)
     assert "runs-on: ubuntu-22.04" in job
     assert 'FREEFALL_GLIBC_MAX: "2.35"' in job
