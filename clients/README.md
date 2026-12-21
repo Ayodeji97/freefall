@@ -100,10 +100,10 @@ drops pip's `direct_url.json`, and fails if the home or repo path appears in
 the client, the brain or its metadata.
 
 The client needs at least the newest glibc symbol version it references,
-which comes from the build machine, so releases build the AppImage on Ubuntu
-22.04 (glibc 2.35, public #1899). `glibc-need.sh` finds that version; the
-build records it in `usr/share/freefall/min-glibc` and, when
-`FREEFALL_GLIBC_MAX` is set, fails if it is newer. Before starting the client
+which comes from the build machine (public #1899). `glibc-need.sh` finds that
+version; the build records it in `usr/share/freefall/min-glibc` and, when
+`FREEFALL_GLIBC_MAX` is set to the oldest glibc a release supports, fails if
+it is newer, so a newer build machine cannot raise it unnoticed. Before starting the client
 (every invocation except `brain`), AppRun compares it with the host's glibc
 and says which version is needed instead of the loader's
 `GLIBC_2.xx not found`.

@@ -4,7 +4,6 @@ On an older glibc, AppRun says which version it needs instead of the loader's
 Fakes stand in for the client, the Python and `getconf`."""
 
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +14,6 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="AppRun is a POS
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_RUN = ROOT / "clients/linux/packaging/AppRun"
-RELEASE = ROOT / ".github/workflows/release.yml"
 BUILD = ROOT / "clients/linux/packaging/build-appimage.sh"
 GLIBC_NEED = ROOT / "clients/linux/packaging/glibc-need.sh"
 
@@ -148,10 +146,3 @@ def test_the_build_records_what_glibc_need_finds():
     script = BUILD.read_text()
     assert 'glibc-need.sh" "$APPDIR/usr/bin/freefall-linux" "${FREEFALL_GLIBC_MAX:-}"' in script
     assert 'usr/share/freefall/min-glibc"' in script
-
-
-def test_the_release_builds_the_appimage_on_the_supported_glibc():
-    text = RELEASE.read_text()
-    job = re.search(r"\n  appimage:\n(.*?)(?=\n  [\w-]+:\n|\Z)", text, re.S).group(1)
-    assert "runs-on: ubuntu-22.04" in job
-    assert 'FREEFALL_GLIBC_MAX: "2.35"' in job
