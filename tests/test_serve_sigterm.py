@@ -31,6 +31,41 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+STARTED = []
+
+
+@pytest.fixture(autouse=True)
+def reap_brains():
+    """Every brain a test started is ended and its pipes closed, even after a
+    failed assertion: no process or unclosed pipe outlives the test."""
+    yield
+    while STARTED:
+        reap(STARTED.pop())
+
+
+def reap(proc):
+    """Kill the brain if it still runs, wait for it, and close its pipes."""
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe:
+            pipe.close()
+
+
+def finish(proc, timeout=10):
+    """(exit code, stderr) of a brain asked to stop. Past the timeout it is
+    killed and reaped, and the test fails."""
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        reap(proc)
+        raise AssertionError(f"the brain did not exit within {timeout} s") from None
+    err = proc.stderr.read()
+    reap(proc)
+    return proc.returncode, err
+
+
 @pytest.fixture
 def home():
     # Short, like tests/ws_test_server.py: a unix socket path has a ~104 byte limit.
@@ -57,24 +92,22 @@ def start_brain(home, port, *, like_the_app=False):
         # Ctrl+C reaches it as in a terminal, even when pytest runs as a background job.
         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
+    STARTED.append(proc)
     control = home / ".freefall" / f"control-{port}.sock"
     deadline = time.monotonic() + 20
     while not control.exists():
         if proc.poll() is not None or time.monotonic() > deadline:
             proc.kill()
-            raise AssertionError(f"the brain did not start: {proc.communicate()[1][-2000:]}")
+            err = proc.communicate()[1]
+            reap(proc)
+            raise AssertionError(f"the brain did not start: {err[-2000:]}")
         time.sleep(0.05)
     return proc, control
 
 
 def stop(proc, sig):
     proc.send_signal(sig)
-    try:
-        code = proc.wait(10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise AssertionError("the brain did not exit within 10 s") from None
-    return code, proc.stderr.read()
+    return finish(proc)
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
@@ -97,12 +130,7 @@ def test_a_brain_started_like_the_app_stops_cleanly(home, how):
         proc.send_signal(signal.SIGTERM)
     else:
         proc.stdin.close()
-    try:
-        code = proc.wait(10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise AssertionError("the brain did not exit within 10 s") from None
-    err = proc.stderr.read()
+    code, err = finish(proc)
     assert code == 0, err
     assert "Fatal Python error" not in err and "Traceback" not in err
     assert not control.exists()
@@ -130,12 +158,7 @@ def test_a_connected_app_session_is_closed_not_dropped(home):
     try:
         rcvd = asyncio.run(run())
     finally:
-        try:
-            code = proc.wait(10)  # already asked to stop: a second SIGTERM would kill it
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise AssertionError("the brain did not exit within 10 s") from None
-        err = proc.stderr.read()
+        code, err = finish(proc)  # already asked to stop: a second SIGTERM would kill it
     assert rcvd is not None and rcvd.code == 1001, rcvd
     assert code == 0, err
     assert not control.exists()
@@ -170,7 +193,8 @@ def test_a_second_sigterm_kills_a_brain_stuck_in_shutdown(home):
         assert proc.poll() is None  # still waiting on the client
         proc.send_signal(signal.SIGTERM)
         started = time.monotonic()
-        assert proc.wait(5) == -signal.SIGTERM
+        code, _ = finish(proc, 5)
+        assert code == -signal.SIGTERM
         assert time.monotonic() - started < 2
 
 
@@ -184,7 +208,8 @@ def test_a_brain_stuck_in_shutdown_still_ends_after_the_grace_period(home):
     with hold_a_client(port):
         started = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        assert proc.wait(TERM_GRACE_S + 10) == 143
+        code, _ = finish(proc, TERM_GRACE_S + 10)
+        assert code == 143
         took = time.monotonic() - started
     assert TERM_GRACE_S - 1 < took < TERM_GRACE_S + 5, took
     assert not control.exists()
@@ -230,17 +255,23 @@ def test_a_stop_during_startup_still_removes_the_control_socket(home, monkeypatc
     from freefall.server import serve, socket_path
 
     monkeypatch.setenv("HOME", str(home))
+    bound = []
 
     async def bound_then_stopped(handler, path, **kwargs):
         s = socket.socket(socket.AF_UNIX)
         s.bind(str(path))
         s.close()
+        bound.append(Path(path))
         raise asyncio.CancelledError
 
     monkeypatch.setattr(asyncio, "start_unix_server", bound_then_stopped)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(serve("127.0.0.1", 0, Config(provider="fake", decider="fake")))
-    assert not socket_path(0).exists()
+    # The path serve() really bound, not one rebuilt from the port: it may name
+    # the port the OS assigned rather than 0.
+    assert len(bound) == 1, bound
+    assert bound[0].parent == socket_path(0).parent
+    assert not bound[0].exists()
 
 
 def test_a_brain_whose_app_went_away_arms_the_hard_stop_first(monkeypatch):
@@ -260,7 +291,8 @@ def test_a_brain_whose_app_went_away_arms_the_hard_stop_first(monkeypatch):
 
     monkeypatch.setattr(os, "kill", kill)
     r, w = os.pipe()
-    cli.exit_with_app(os.fdopen(r, "rb"))
-    os.close(w)
-    assert done.wait(5)
+    with os.fdopen(r, "rb") as app_end:
+        cli.exit_with_app(app_end)
+        os.close(w)
+        assert done.wait(5)
     assert calls == [("hard stop", cli.TERM_GRACE_S), ("kill", signal.SIGTERM)]
