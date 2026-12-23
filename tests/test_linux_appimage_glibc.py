@@ -66,7 +66,7 @@ def started(appdir):
     return (appdir / "client.started").exists(), (appdir / "brain.started").exists()
 
 
-@pytest.mark.parametrize("args", [(), ("client", "--help")])
+@pytest.mark.parametrize("args", [(), ("client", "--help"), ("stop",)])
 @pytest.mark.parametrize("have", ["glibc 2.31", "glibc 2.34", "glibc 1.99"])
 def test_an_older_glibc_says_which_one_is_needed_and_starts_nothing(appdir, args, have):
     done = run(appdir, *args, glibc=have)
